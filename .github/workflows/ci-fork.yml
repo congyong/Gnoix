@@ -44,10 +44,18 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            build 2>&1 | tail -120
+            build > /tmp/build.log 2>&1
+          status=$?
+          if [ $status -ne 0 ]; then
+            echo "===== 错误（完整）====="
+            grep -nE "error:|Undefined symbols|BUILD FAILED" /tmp/build.log | head -60 || true
+          fi
+          exit $status
 
-      - name: Collect errors
-        if: failure()
-        run: |
-          echo "===== 编译错误摘要 ====="
-          true
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/build.log
+          if-no-files-found: ignore
