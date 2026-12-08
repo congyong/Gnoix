@@ -1,0 +1,53 @@
+name: CI (fork verify)
+
+# Fork-only workflow: oilycn 的 build.yml 只在 push/PR 到 main 时跑，而且来自外部贡献者的
+# PR 会停在 "action_required" 等维护者批准。这条只在本 fork 的 ci-verify 分支上编译，
+# 用来确认 PR 的代码真的能过编译；不进入上游 PR。
+
+on:
+  push:
+    branches: [ ci-verify ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode
+        run: xcodebuild -version
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: |
+            Pods
+            ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-pods-${{ hashFiles('**/Podfile.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-pods-
+
+      - name: Pod install
+        run: pod install --repo-update
+
+      - name: Build (Debug, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace Gnoix.xcworkspace \
+            -scheme Gnoix \
+            -configuration Debug \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tail -120
+
+      - name: Collect errors
+        if: failure()
+        run: |
+          echo "===== 编译错误摘要 ====="
+          true
