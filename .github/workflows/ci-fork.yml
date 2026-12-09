@@ -11,7 +11,8 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # macos-15 池连续 5 次排到超时被取消（0 step），换到 macos-14 池；Xcode 16.x 一样能编这个工程
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
 
