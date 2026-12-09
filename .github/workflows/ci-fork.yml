@@ -60,6 +60,18 @@ jobs:
           path: /tmp/build.log
           if-no-files-found: ignore
 
+      - name: Build companion dylib (GnoixReplayAgent)
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          xcrun -sdk iphoneos clang -arch arm64 \
+            -miphoneos-version-min=16.0 -dynamiclib -fobjc-arc -O2 \
+            -framework Foundation -framework UIKit \
+            -install_name @executable_path/GnoixReplayAgent.dylib \
+            ReplayAgent/GnoixReplayAgent.m -o build/GnoixReplayAgent.dylib
+          xcrun codesign -s - -f build/GnoixReplayAgent.dylib || true
+          ls -lh build/GnoixReplayAgent.dylib
+
       - name: Package unsigned IPA
         if: success()
         run: |
@@ -69,7 +81,9 @@ jobs:
           test -d "$APP"
           rm -rf Payload Gnoix-unsigned.ipa
           mkdir -p Payload
+          # 随包带上配套 dylib，宿主可用 install_replay_agent 装进共享插件目录
           cp -R "$APP" Payload/
+          cp build/GnoixReplayAgent.dylib "Payload/Gnoix.app/"
           # 未签名 IPA，供 Sideloadly / SideStore / 自签工具使用
           zip -qry Gnoix-unsigned.ipa Payload
           ls -lh Gnoix-unsigned.ipa
