@@ -66,7 +66,7 @@ jobs:
           mkdir -p build
           xcrun -sdk iphoneos clang -arch arm64 \
             -miphoneos-version-min=16.0 -dynamiclib -fobjc-arc -O2 \
-            -framework Foundation -framework UIKit \
+            -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
             -install_name @executable_path/GnoixReplayAgent.dylib \
             ReplayAgent/GnoixReplayAgent.m -o build/GnoixReplayAgent.dylib
           xcrun codesign -s - -f build/GnoixReplayAgent.dylib || true
