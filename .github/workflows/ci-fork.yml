@@ -1,8 +1,8 @@
-name: CI (fork verify)
+name: CI (fork verify + unsigned IPA)
 
-# Fork-only workflow: oilycn 的 build.yml 只在 push/PR 到 main 时跑，而且来自外部贡献者的
-# PR 会停在 "action_required" 等维护者批准。这条只在本 fork 的 ci-verify 分支上编译，
-# 用来确认 PR 的代码真的能过编译；不进入上游 PR。
+# Fork-only：oilycn 的 build.yml 只在 push/PR 到 main 时跑，外部贡献者的 PR 还会停在
+# action_required 等维护者批准。这条只在本 fork 的分支上编译并打出未签名 IPA，
+# 用来验证 PR 代码真能过编译、以及给真机自签名安装用；不进入上游 PR。
 
 on:
   push:
@@ -31,13 +31,13 @@ jobs:
       - name: Pod install
         run: pod install --repo-update
 
-      - name: Build (Debug, unsigned)
+      - name: Build Release (unsigned)
         run: |
           set -o pipefail
           xcodebuild \
             -workspace Gnoix.xcworkspace \
             -scheme Gnoix \
-            -configuration Debug \
+            -configuration Release \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             CODE_SIGNING_ALLOWED=NO \
@@ -47,7 +47,7 @@ jobs:
             build > /tmp/build.log 2>&1
           status=$?
           if [ $status -ne 0 ]; then
-            echo "===== 错误（完整）====="
+            echo "===== 错误 ====="
             grep -nE "error:|Undefined symbols|BUILD FAILED" /tmp/build.log | head -60 || true
           fi
           exit $status
@@ -59,3 +59,25 @@ jobs:
           name: build-log
           path: /tmp/build.log
           if-no-files-found: ignore
+
+      - name: Package unsigned IPA
+        if: success()
+        run: |
+          set -euo pipefail
+          APP=$(find ~/Library/Developer/Xcode/DerivedData -path "*Build/Products/Release-iphoneos/Gnoix.app" | head -1)
+          echo "APP=$APP"
+          test -d "$APP"
+          rm -rf Payload Gnoix-unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          # 未签名 IPA，供 Sideloadly / SideStore / 自签工具使用
+          zip -qry Gnoix-unsigned.ipa Payload
+          ls -lh Gnoix-unsigned.ipa
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gnoix-unsigned-ipa
+          path: Gnoix-unsigned.ipa
+          if-no-files-found: error
