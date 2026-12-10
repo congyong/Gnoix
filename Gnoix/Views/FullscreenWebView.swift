@@ -148,6 +148,10 @@ struct FullscreenWebPlayerView: UIViewRepresentable {
         webView.scrollView.isScrollEnabled = true
         webView.scrollView.bounces = false
         webView.allowsBackForwardNavigationGestures = true
+        // 与内嵌播放器保持一致：开启自定义 UA 后，全屏也用同一套判定
+        if let ua = PlayerUA.userAgent(for: url) {
+            webView.customUserAgent = ua
+        }
         
         // 设置背景色为黑色
         webView.backgroundColor = .black
@@ -170,6 +174,10 @@ struct FullscreenWebPlayerView: UIViewRepresentable {
     }
     
     func updateUIView(_ uiView: WKWebView, context: Context) {
+        if let ua = PlayerUA.userAgent(for: url), uiView.customUserAgent != ua {
+            uiView.customUserAgent = ua
+            uiView.reload()
+        }
         if context.coordinator.lastRequestedURLString != url,
            let validURL = context.coordinator.validateURL(url) {
             context.coordinator.lastRequestedURLString = url
