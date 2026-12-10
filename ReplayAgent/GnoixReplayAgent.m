@@ -2,27 +2,17 @@
 //  GnoixReplayAgent.m
 //  Companion tweak for Gnoix's MCP remote control, with an in-app visual recorder.
 //
-//  Two roles, both driven from the host over 127.0.0.1:8960 (newline-delimited JSON):
+//  Design note (important): the overlay is NOT its own UIWindow.
+//  A second UIWindow sits above the app and swallows every touch, even when its hitTest: returns nil -
+//  UIKit does not forward the event back down to the app window (verified on device: the whole screen
+//  became untappable). So the overlay is a plain subview of the app's key window whose hitTest: returns
+//  the REC button and nil everywhere else, which lets UIKit fall through to the app's own views.
 //
-//    host -> agent : {"cmd":"tap","x":..,"y":..}            raw UITouch injection
-//                    {"cmd":"swipe","x1":..,"y1":..,"x2":..,"y2":..,"ms":300}
-//                    {"cmd":"text","text":".."}
-//                    {"cmd":"record_start"} / {"cmd":"record_stop"}
-//                    {"cmd":"replay","name":"default","speed":1.0,"loop":1}
-//                    {"cmd":"params_get"} / {"cmd":"params_set","params":{...}}
-//                    {"cmd":"ui_show"} / {"cmd":"ui_hide"}
-//                    {"cmd":"script_list"} / {"cmd":"script_save","name":..}
-//                    {"cmd":"status"}
+//  Commands (NDJSON over 127.0.0.1:8960):
+//    tap / swipe / text / record_start / record_stop / replay / params_get / params_set /
+//    ui_show / ui_hide / script_save / script_list / status
 //
-//    agent -> host : {"event":"hello", pid, bundle, caps}
-//                    {"event":"record","step":{t,op,x,y,label,cls}}
-//                    {"event":"record_stop","steps":[...]}
-//                    {"event":"params","params":{...}}
-//                    {"event":"ack","cmd":..,"ok":..}
-//
-//  The visual part is what the HTTP sidecar cannot offer: a draggable REC button, a live step
-//  badge, a ripple for every captured tap, and a parameter store (speed / loop / step delay /
-//  match by point or label / on-error policy) that both the UI and the MCP tools read and write.
+//  Pushes: hello, record, record_stop, params, scripts, ack, status, text
 //
 //  No third-party dependencies.
 //
@@ -44,8 +34,8 @@ static const int kGXPort = 8960;
 @property (nonatomic) double speed;
 @property (nonatomic) NSInteger loop;
 @property (nonatomic) double stepDelayMs;
-@property (nonatomic, copy) NSString *matchBy;   // "point" | "label"
-@property (nonatomic, copy) NSString *onError;   // "continue" | "abort"
+@property (nonatomic, copy) NSString *matchBy;
+@property (nonatomic, copy) NSString *onError;
 @property (nonatomic) BOOL showOverlay;
 @property (nonatomic) BOOL ripple;
 + (instancetype)shared;
@@ -117,6 +107,145 @@ static NSInteger gTapCount = 0;
 
 static void GXUpdateOverlay(void);
 static void GXRecord(BOOL on);
+static UIWindow *GXKeyWindow(void);
+
+#pragma mark - overlay (passthrough subview)
+
+@interface GXOverlayView : UIView
+@property (nonatomic, strong) UIButton *recButton;
+@property (nonatomic, strong) UILabel *badge;
+@property (nonatomic, strong) UILabel *hint;
+- (void)refresh;
+- (void)pulseAt:(CGPoint)point;
+@end
+
+@implementation GXOverlayView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+
+        CGFloat w = frame.size.width;
+        UIButton *rec = [UIButton buttonWithType:UIButtonTypeSystem];
+        rec.frame = CGRectMake(MAX(12, w - 96), 96, 84, 36);
+        rec.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+        [rec setTitle:@"REC" forState:UIControlStateNormal];
+        [rec setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        rec.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+        rec.layer.cornerRadius = 18;
+        rec.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [rec addTarget:self action:@selector(toggleRecord) forControlEvents:UIControlEventTouchUpInside];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(drag:)];
+        [rec addGestureRecognizer:pan];
+        [self addSubview:rec];
+        self.recButton = rec;
+
+        UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(MAX(12, w - 96), 138, 84, 22)];
+        badge.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
+        badge.textColor = UIColor.whiteColor;
+        badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
+        badge.textAlignment = NSTextAlignmentCenter;
+        badge.layer.cornerRadius = 8;
+        badge.clipsToBounds = YES;
+        badge.text = @"steps 0";
+        badge.userInteractionEnabled = NO;
+        badge.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [self addSubview:badge];
+        self.badge = badge;
+
+        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(MAX(12, w - 150), 164, 138, 18)];
+        hint.font = [UIFont systemFontOfSize:10];
+        hint.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+        hint.textAlignment = NSTextAlignmentRight;
+        hint.userInteractionEnabled = NO;
+        hint.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        hint.text = @"gnoix agent";
+        [self addSubview:hint];
+        self.hint = hint;
+    }
+    return self;
+}
+
+// 关键：只有 REC 按钮吃事件，其它一律返回 nil → UIKit 继续往下层 App 的视图走。
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.hidden || self.alpha < 0.01) return nil;
+    CGPoint inButton = [self convertPoint:point toView:self.recButton];
+    if (self.recButton && CGRectContainsPoint(self.recButton.bounds, inButton)) {
+        return [self.recButton hitTest:[self.recButton convertPoint:point fromView:self] withEvent:event] ?: self.recButton;
+    }
+    if (CGRectContainsPoint(self.badge.frame, point) || CGRectContainsPoint(self.hint.frame, point)) {
+        return nil;   // 装饰不接事件
+    }
+    return nil;       // 其余穿透
+}
+
+- (void)drag:(UIPanGestureRecognizer *)pan {
+    CGPoint t = [pan translationInView:self];
+    self.recButton.center = CGPointMake(self.recButton.center.x + t.x, self.recButton.center.y + t.y);
+    self.badge.center = CGPointMake(self.badge.center.x + t.x, self.badge.center.y + t.y);
+    self.hint.center = CGPointMake(self.hint.center.x + t.x, self.hint.center.y + t.y);
+    [pan setTranslation:CGPointZero inView:self];
+}
+
+- (void)refresh {
+    self.badge.text = [NSString stringWithFormat:@"steps %lu", (unsigned long)gSteps.count];
+    [self.recButton setTitle:(gRecording ? @"STOP" : @"REC") forState:UIControlStateNormal];
+    self.recButton.backgroundColor = gRecording ? [UIColor colorWithRed:0.85 green:0.15 blue:0.15 alpha:0.85]
+                                                : [UIColor colorWithWhite:0 alpha:0.72];
+    self.hint.text = [NSString stringWithFormat:@"%.1fx  loop %ld", GXParams.shared.speed, (long)GXParams.shared.loop];
+}
+
+- (void)toggleRecord {
+    GXRecord(gRecording ? NO : YES);
+    [self refresh];
+}
+
+- (void)pulseAt:(CGPoint)point {
+    if (!GXParams.shared.ripple) return;
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(point.x - 14, point.y - 14, 28, 28)];
+    dot.backgroundColor = [UIColor colorWithRed:1 green:0.3 blue:0.3 alpha:0.35];
+    dot.layer.cornerRadius = 14;
+    dot.userInteractionEnabled = NO;
+    [self addSubview:dot];
+    [UIView animateWithDuration:0.45 animations:^{
+        dot.transform = CGAffineTransformMakeScale(2.2, 2.2);
+        dot.alpha = 0;
+    } completion:^(BOOL finished) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [dot removeFromSuperview]; });
+    }];
+}
+@end
+
+static GXOverlayView *gOverlay = nil;
+
+static void GXAttachOverlay(void) {
+    UIWindow *window = GXKeyWindow();
+    if (!window) return;
+    if (!gOverlay) {
+        gOverlay = [[GXOverlayView alloc] initWithFrame:window.bounds];
+    }
+    if (gOverlay.superview != window) {
+        [gOverlay removeFromSuperview];
+        gOverlay.frame = window.bounds;
+        [window addSubview:gOverlay];
+    }
+    gOverlay.hidden = !GXParams.shared.showOverlay;
+    [gOverlay refresh];
+}
+
+static void GXUpdateOverlay(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!GXParams.shared.showOverlay) {
+            gOverlay.hidden = YES;
+            return;
+        }
+        GXAttachOverlay();
+        // 键盘/旋转时 window 可能换，隔一小会儿再校正一次
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ GXAttachOverlay(); });
+    });
+}
 
 static NSDictionary *GXStep(UIView *hit, CGPoint p, NSString *op) {
     NSString *label = @"";
@@ -131,135 +260,6 @@ static NSDictionary *GXStep(UIView *hit, CGPoint p, NSString *op) {
     return @{@"t": @((CFAbsoluteTimeGetCurrent() - gT0) * 1000.0),
              @"op": op, @"x": @(round(p.x)), @"y": @(round(p.y)),
              @"label": label, @"cls": NSStringFromClass(hit.class) ?: @""};
-}
-
-#pragma mark - overlay UI
-
-@interface GXOverlayWindow : UIWindow
-@end
-
-@implementation GXOverlayWindow
-// 关键：悬浮窗的 rootViewController.view 是全屏的，如果它参与 hit-test，整个 App 都会点不动。
-// 这里让 root view 完全不接事件，并且只对"可交互的自身子视图"（REC 按钮）返回 YES，
-// 涟漪这种装饰视图 userInteractionEnabled = NO，自然被跳过。
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    for (UIView *v in self.subviews) {
-        if (v.hidden || !v.userInteractionEnabled) continue;
-        if (self.rootViewController && v == self.rootViewController.view) continue;
-        if (CGRectContainsPoint(v.frame, point)) return YES;
-    }
-    return NO;
-}
-@end
-
-@interface GXOverlayController : NSObject
-@property (nonatomic, strong) GXOverlayWindow *window;
-@property (nonatomic, strong) UILabel *badge;
-@property (nonatomic, strong) UIButton *recButton;
-@property (nonatomic, strong) UILabel *hint;
-- (void)show:(BOOL)show;
-- (void)pulseAt:(CGPoint)point;
-- (void)refreshBadge;
-@end
-
-@implementation GXOverlayController
-
-- (instancetype)init {
-    if ((self = [super init])) {
-        UIWindowScene *scene = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)s; break; }
-        }
-        GXOverlayWindow *w = scene ? [[GXOverlayWindow alloc] initWithWindowScene:scene]
-                                   : [[GXOverlayWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-        w.windowLevel = UIWindowLevelAlert + 1;
-        w.backgroundColor = UIColor.clearColor;
-        w.rootViewController = [UIViewController new];
-        // 全屏容器必须彻底不接事件，否则会把 App 的点击全吃掉
-        w.rootViewController.view.userInteractionEnabled = NO;
-        w.rootViewController.view.backgroundColor = UIColor.clearColor;
-        w.hidden = YES;
-        self.window = w;
-
-        UIButton *rec = [UIButton buttonWithType:UIButtonTypeSystem];
-        rec.frame = CGRectMake(12, 90, 84, 36);
-        rec.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
-        [rec setTitle:@"REC" forState:UIControlStateNormal];
-        [rec setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        rec.titleLabel.font = [UIFont boldSystemFontOfSize:14];
-        rec.layer.cornerRadius = 18;
-        [rec addTarget:self action:@selector(toggleRecord) forControlEvents:UIControlEventTouchUpInside];
-        [w addSubview:rec];
-        self.recButton = rec;
-
-        UILabel *badge = [[UILabel alloc] initWithFrame:CGRectMake(12, 132, 120, 22)];
-        badge.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightMedium];
-        badge.textColor = UIColor.whiteColor;
-        badge.backgroundColor = [UIColor colorWithWhite:0 alpha:0.6];
-        badge.textAlignment = NSTextAlignmentCenter;
-        badge.layer.cornerRadius = 8;
-        badge.clipsToBounds = YES;
-        badge.text = @"steps 0";
-        [w addSubview:badge];
-        self.badge = badge;
-
-        UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(12, 158, 210, 20)];
-        hint.font = [UIFont systemFontOfSize:11];
-        hint.textColor = [UIColor colorWithWhite:1 alpha:0.85];
-        hint.text = @"Gnoix agent";
-        [w addSubview:hint];
-        self.hint = hint;
-    }
-    return self;
-}
-
-- (void)show:(BOOL)show {
-    self.window.hidden = !show;
-    if (show) [self refreshBadge];
-}
-
-- (void)refreshBadge {
-    self.badge.text = [NSString stringWithFormat:@"steps %lu", (unsigned long)gSteps.count];
-    [self.recButton setTitle:(gRecording ? @"STOP" : @"REC") forState:UIControlStateNormal];
-    self.recButton.backgroundColor = gRecording ? [UIColor colorWithRed:0.85 green:0.15 blue:0.15 alpha:0.85]
-                                                : [UIColor colorWithWhite:0 alpha:0.72];
-    self.hint.text = [NSString stringWithFormat:@"speed %.1fx  loop %ld", GXParams.shared.speed, (long)GXParams.shared.loop];
-}
-
-- (void)toggleRecord {
-    GXRecord(gRecording ? NO : YES);
-    [self refreshBadge];
-}
-
-- (void)pulseAt:(CGPoint)point {
-    if (!GXParams.shared.ripple) return;
-    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(point.x - 14, point.y - 14, 28, 28)];
-    dot.backgroundColor = [UIColor colorWithRed:1 green:0.3 blue:0.3 alpha:0.35];
-    dot.layer.cornerRadius = 14;
-    dot.userInteractionEnabled = NO;
-    dot.userInteractionEnabled = NO;
-    [self.window insertSubview:dot belowSubview:self.recButton];
-    [UIView animateWithDuration:0.45 animations:^{
-        dot.transform = CGAffineTransformMakeScale(2.2, 2.2);
-        dot.alpha = 0;
-    } completion:^(BOOL finished) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [dot removeFromSuperview]; });
-    }];
-}
-@end
-
-static GXOverlayController *gOverlay = nil;
-
-static void GXUpdateOverlay(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (GXParams.shared.showOverlay) {
-            if (!gOverlay) gOverlay = [GXOverlayController new];
-            [gOverlay show:YES];
-            [gOverlay refreshBadge];
-        } else if (gOverlay) {
-            [gOverlay show:NO];
-        }
-    });
 }
 
 #pragma mark - touch injection
@@ -279,12 +279,15 @@ static UITouch *GXMakeTouch(UIWindow *window, UIView *view, CGPoint point, UITou
 }
 
 static UIWindow *GXKeyWindow(void) {
-    UIWindow *w = UIApplication.sharedApplication.keyWindow;
-    if (w) return w;
-    for (UIWindow *candidate in UIApplication.sharedApplication.windows) {
-        if (candidate.isKeyWindow) return candidate;
+    UIWindow *fallback = nil;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+            if (w.isKeyWindow) return w;
+            if (!fallback && w.windowLevel <= UIWindowLevelNormal + 1 && !w.hidden) fallback = w;
+        }
     }
-    return UIApplication.sharedApplication.windows.firstObject;
+    return fallback ?: UIApplication.sharedApplication.windows.firstObject;
 }
 
 static BOOL GXSendTouch(UIWindow *window, CGPoint point, UITouchPhase phase) {
@@ -368,7 +371,7 @@ static void GXSendEvent(id self, SEL _cmd, UIEvent *event) {
                 NSDictionary *step = GXStep(hit, p, @"ended");
                 [gSteps addObject:step];
                 GXEvent(@"record", @{@"step": step});
-                if (gOverlay) [gOverlay refreshBadge];
+                if (gOverlay) [gOverlay refresh];
             }
         }
     }
