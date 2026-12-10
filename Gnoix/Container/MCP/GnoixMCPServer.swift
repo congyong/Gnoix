@@ -29,7 +29,7 @@ public final class GnoixMCPServer: ObservableObject {
 /// 客户端 initialize 时就能看到，便于区分"装的是哪个包"。
 public enum GnoixMCPVersion {
     public static let upstream = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
-    public static let layer = "1.9.2"
+    public static let layer = "1.9.3"
     public static var full: String { "\(upstream)+mcp\(layer)" }
 }
     public static let shared = GnoixMCPServer()
@@ -926,6 +926,19 @@ public enum GnoixMCPVersion {
             case "install_replay_agent":
                 output = jsonText(GnoixMCPHostKit.shared.installReplayAgent())
 
+            case "player_ua":
+                var patch: [String: Any]? = nil
+                if arguments["enabled"] != nil || arguments["live_ua"] != nil
+                    || arguments["vod_ua"] != nil || arguments["mode"] != nil {
+                    var p: [String: Any] = [:]
+                    if let v = arguments["enabled"] as? Bool { p["enabled"] = v }
+                    if let v = arguments["live_ua"] as? String { p["live_ua"] = v }
+                    if let v = arguments["vod_ua"] as? String { p["vod_ua"] = v }
+                    if let v = arguments["mode"] as? String { p["mode"] = v }
+                    patch = p
+                }
+                output = jsonText(GnoixMCPHostKit.shared.playerUA(patch))
+
             case "agent_params":
                 output = jsonText(await GnoixMCPHostKit.shared.agentParams(arguments["params"] as? [String: Any]))
 
@@ -1447,6 +1460,16 @@ public enum GnoixMCPVersion {
                 "name": "install_replay_agent",
                 "description": "把随包附带的 GnoixReplayAgent.dylib 复制到共享插件目录（Documents/SharedTweaks），之后用 toggle_tweak 给目标 App 打开即可获得 agent 模式（真触摸/滑动/录制回放）。",
                 "inputSchema": [ "type": "object", "properties": [:] as [String: Any] ]
+            ],
+            [
+                "name": "player_ua",
+                "description": "读写播放器 User-Agent（直播/点播分开）：enabled / live_ua / vod_ua / mode(auto|live|vod)。不传参数即读取；改动后重新打开播放页生效。",
+                "inputSchema": [ "type": "object", "properties": [
+                    "enabled": ["type": "boolean"],
+                    "live_ua": ["type": "string", "description": "直播播放用的 UA"],
+                    "vod_ua": ["type": "string", "description": "点播播放用的 UA"],
+                    "mode": ["type": "string", "enum": ["auto", "live", "vod"]]
+                ] ]
             ],
             [
                 "name": "agent_params",

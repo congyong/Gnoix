@@ -222,6 +222,23 @@ public final class GnoixMCPHostKit {
                 "next": "call toggle_tweak {app_id, tweak_id:\"GnoixReplayAgent.dylib\", is_shared:true, enabled:true} then relaunch the app"]
     }
 
+    /// 播放器 UA（直播/点播分开）：与设置页共用同一批 UserDefaults 键
+    public func playerUA(_ update: [String: Any]?) -> [String: Any] {
+        let d = UserDefaults.standard
+        if let update {
+            if let v = update["enabled"] as? Bool { d.set(v, forKey: "gnoix.playerUA.enabled") }
+            if let v = update["live_ua"] as? String { d.set(v, forKey: "gnoix.playerUA.live") }
+            if let v = update["vod_ua"] as? String { d.set(v, forKey: "gnoix.playerUA.vod") }
+            if let v = update["mode"] as? String { d.set(v, forKey: "gnoix.playerUA.mode") }
+        }
+        return ["ok": true,
+                "enabled": d.bool(forKey: "gnoix.playerUA.enabled"),
+                "live_ua": d.string(forKey: "gnoix.playerUA.live") ?? "",
+                "vod_ua": d.string(forKey: "gnoix.playerUA.vod") ?? "",
+                "mode": d.string(forKey: "gnoix.playerUA.mode") ?? "auto",
+                "note": "生效需重新打开播放页；auto 判定看 /live/、channel、?live 或 m3u8 且无 duration/start/end"]
+    }
+
     /// 读写 dylib 的录制参数（speed / loop / stepDelayMs / matchBy / onError / showOverlay / ripple）
     public func agentParams(_ params: [String: Any]?) async -> [String: Any] {
         guard let pid = GnoixGuestClient.shared.pidHint,

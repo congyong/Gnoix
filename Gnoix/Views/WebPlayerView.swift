@@ -3,6 +3,71 @@ import GnoixPluginKit
 import WebKit
 import Combine
 
+
+// MARK: - Player User-Agent（直播 / 点播分开）
+//
+// 站点经常只认特定 UA：直播频道大多只接受 App 形态的 UA（参考 aplayer 的
+// "okHttp/Mod-1.5.0.0"，用于解决"部分频道无法播放"），点播页则更常认移动版 Safari。
+// 默认关闭，保持旧行为；开启后按 URL 判定直播/点播各用一套。
+enum PlayerUA {
+    static let enabledKey = "gnoix.playerUA.enabled"
+    static let vodKey = "gnoix.playerUA.vod"
+    static let liveKey = "gnoix.playerUA.live"
+    static let modeKey = "gnoix.playerUA.mode"        // auto | live | vod
+
+    static let defaultVOD = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+    static let defaultLive = "okHttp/Mod-1.5.0.0"
+
+    static var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    static var mode: String {
+        get { UserDefaults.standard.string(forKey: modeKey) ?? "auto" }
+        set { UserDefaults.standard.set(newValue, forKey: modeKey) }
+    }
+
+    static var vodUA: String {
+        get {
+            let value = UserDefaults.standard.string(forKey: vodKey) ?? ""
+            return value.isEmpty ? defaultVOD : value
+        }
+        set { UserDefaults.standard.set(newValue, forKey: vodKey) }
+    }
+
+    static var liveUA: String {
+        get {
+            let value = UserDefaults.standard.string(forKey: liveKey) ?? ""
+            return value.isEmpty ? defaultLive : value
+        }
+        set { UserDefaults.standard.set(newValue, forKey: liveKey) }
+    }
+
+    /// 直播判定：强制模式优先；否则看路径/参数特征，最后用 m3u8 是否带点播区间参数兜底。
+    static func isLive(_ url: String) -> Bool {
+        switch mode {
+        case "live": return true
+        case "vod": return false
+        default: break
+        }
+        let lower = url.lowercased()
+        if lower.contains("/live/") || lower.contains("channel") || lower.contains("?live") || lower.contains("&live") {
+            return true
+        }
+        if lower.contains(".m3u8") && !lower.contains("duration=") && !lower.contains("start=") && !lower.contains("end=") {
+            return true
+        }
+        return false
+    }
+
+    /// nil 表示"不干预"，调用方应沿用系统默认。
+    static func userAgent(for url: String) -> String? {
+        guard enabled else { return nil }
+        return isLive(url) ? liveUA : vodUA
+    }
+}
+
 // MARK: - WebPlayer Navigation Controller
 final class WebPlayerNavigationController: ObservableObject {
     public weak var webView: WKWebView?
@@ -50,7 +115,8 @@ struct WebPlayerView: UIViewRepresentable {
         }
         
         let webView = WKWebView(frame: .zero, configuration: configuration)
-        webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        // 默认仍是原来那条 UA；开启自定义后按直播/点播切换
+        webView.customUserAgent = PlayerUA.userAgent(for: url) ?? PlayerUA.defaultVOD
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -86,6 +152,12 @@ struct WebPlayerView: UIViewRepresentable {
     func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.parent = self
         context.coordinator.attachController(controller, to: uiView)
+
+        // UA 设置变化后 WKWebView 不会自动生效，需要重新设一次并重载
+        if let ua = PlayerUA.userAgent(for: url), uiView.customUserAgent != ua {
+            uiView.customUserAgent = ua
+            uiView.reload()
+        }
 
         let desiredBehavior: UIScrollView.ContentInsetAdjustmentBehavior = isFullscreen ? .never : .automatic
         if uiView.scrollView.contentInsetAdjustmentBehavior != desiredBehavior {

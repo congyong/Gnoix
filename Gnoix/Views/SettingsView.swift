@@ -38,6 +38,12 @@ struct SettingsView: View {
     @State private var showSourceSwitchToast = false
     @State private var showingClearCacheAlert = false
     @State private var showingAddCustomWebPage = false
+
+    // 播放器 UA（直播/点播分开）
+    @AppStorage("gnoix.playerUA.enabled") private var playerUAEnabled = false
+    @AppStorage("gnoix.playerUA.vod") private var playerUA_VOD = ""
+    @AppStorage("gnoix.playerUA.live") private var playerUA_Live = ""
+    @AppStorage("gnoix.playerUA.mode") private var playerUAMode = "auto"
     @State private var showingConfigExporter = false
     @State private var exportConfigDocument: AppConfigBackupDocument?
     @State private var exportShareURL: URL?
@@ -81,6 +87,9 @@ struct SettingsView: View {
                 
                 // 3. 外观与个性化
                 themeSection
+
+                // 3.5 播放器 UA（直播 / 点播分开）
+                playerUASection
                 
                 // 4. 存储与数据深度管理
                 storageSection
@@ -640,6 +649,53 @@ struct SettingsView: View {
         }
     }
     
+    // MARK: - 3.5 Player User-Agent
+    private var playerUASection: some View {
+        Section {
+            Toggle("启用自定义播放器 UA", isOn: $playerUAEnabled)
+
+            if playerUAEnabled {
+                Picker("判定方式", selection: $playerUAMode) {
+                    Text("自动识别").tag("auto")
+                    Text("总是直播").tag("live")
+                    Text("总是点播").tag("vod")
+                }
+                .pickerStyle(.segmented)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("直播 UA")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(PlayerUA.defaultLive, text: $playerUA_Live, axis: .vertical)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("点播 UA")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField(PlayerUA.defaultVOD, text: $playerUA_VOD, axis: .vertical)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.footnote.monospaced())
+                }
+
+                Button("恢复默认") {
+                    playerUA_Live = PlayerUA.defaultLive
+                    playerUA_VOD = PlayerUA.defaultVOD
+                    playerUAMode = "auto"
+                }
+                .foregroundStyle(.blue)
+            }
+        } header: {
+            Text("播放器 UA")
+        } footer: {
+            Text("默认关闭。开启后按判定方式选择 UA：自动识别会看 URL 是否像直播（/live/、channel、?live，或 m3u8 且不带 duration/start/end 参数）；很多直播频道只接受 App 形态的 UA，点播页更常认移动端 Safari。")
+        }
+    }
+
     // MARK: - 4. Storage Section
     private var storageSection: some View {
         Section {
